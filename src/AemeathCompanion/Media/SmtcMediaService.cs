@@ -151,8 +151,7 @@ public sealed class SmtcMediaService : IDisposable
                     ordered.Add(s);
             }
 
-            (GlobalSystemMediaTransportControlsSession Session, GlobalSystemMediaTransportControlsSessionMediaProperties Props, GlobalSystemMediaTransportControlsSessionPlaybackInfo Info, GlobalSystemMediaTransportControlsSessionTimelineProperties Timeline, MusicFilterDecision Decision)? bestPlaying = null;
-            (GlobalSystemMediaTransportControlsSession Session, GlobalSystemMediaTransportControlsSessionMediaProperties Props, GlobalSystemMediaTransportControlsSessionPlaybackInfo Info, GlobalSystemMediaTransportControlsSessionTimelineProperties Timeline, MusicFilterDecision Decision)? bestPaused = null;
+            var evaluated = new List<(GlobalSystemMediaTransportControlsSession Session, GlobalSystemMediaTransportControlsSessionMediaProperties Props, GlobalSystemMediaTransportControlsSessionPlaybackInfo Info, GlobalSystemMediaTransportControlsSessionTimelineProperties Timeline, MediaSessionCandidate Candidate, MusicFilterDecision Decision)>(ordered.Count);
             string? lastIgnoredReason = null;
 
             foreach (var session in ordered)
@@ -184,14 +183,8 @@ public sealed class SmtcMediaService : IDisposable
                         Duration: duration);
 
                     var decision = MusicSessionFilter.Evaluate(candidate, browserTitles);
-                    if (decision.IsMusic)
-                    {
-                        if (candidate.IsPlaying && bestPlaying is null)
-                            bestPlaying = (session, props, info, timeline, decision);
-                        else if (candidate.IsPaused && bestPaused is null)
-                            bestPaused = (session, props, info, timeline, decision);
-                    }
-                    else if (candidate.IsPlaying && lastIgnoredReason is null)
+                    evaluated.Add((session, props, info, timeline, candidate, decision));
+                    if (!decision.IsMusic && candidate.IsPlaying && lastIgnoredReason is null)
                     {
                         lastIgnoredReason = decision.Reason;
                     }
@@ -202,8 +195,9 @@ public sealed class SmtcMediaService : IDisposable
                 }
             }
 
-            var chosen = bestPlaying ?? bestPaused;
-            if (chosen is null)
+            int chosenIndex = SelectMusicSessionIndex(
+                evaluated.Select(e => (e.Candidate, e.Decision)).ToList());
+            if (chosenIndex < 0)
             {
                 AttachSession(null);
                 var empty = new MediaSnapshot
@@ -218,7 +212,7 @@ public sealed class SmtcMediaService : IDisposable
                 return;
             }
 
-            var (winSession, winProps, winInfo, winTimeline, winDecision) = chosen.Value;
+            var (winSession, winProps, winInfo, winTimeline, _, winDecision) = evaluated[chosenIndex];
             AttachSession(winSession);
 
             string title = string.IsNullOrWhiteSpace(winProps.Title) ? "Unknown track" : winProps.Title.Trim();
@@ -226,11 +220,19 @@ public sealed class SmtcMediaService : IDisposable
             string album = (winProps.AlbumTitle ?? string.Empty).Trim();
             string appShort = MusicSessionFilter.ShortAppName(winSession.SourceAppUserModelId ?? string.Empty);
 
-            string artKey = $"{appShort}|{title}|{artist}|{album}|{winProps.Thumbnail is not null}";
-            if (!string.Equals(artKey, _lastArtKey, StringComparison.Ordinal) || (_cachedArt is null && winProps.Thumbnail is not null))
+            string trackKey = BuildTrackArtKey(appShort, title, artist, album);
+            bool hasThumbnail = winProps.Thumbnail is not null;
+            var artAction = ResolveArtworkCacheAction(trackKey, _lastArtKey, _cachedArt is not null, hasThumbnail);
+            if (artAction == ArtworkCacheAction.Decode)
             {
-                _lastArtKey = artKey;
+                _lastArtKey = trackKey;
                 (_cachedArt, _cachedTint) = await DecodeThumbnailAsync(winProps.Thumbnail);
+            }
+            else if (artAction == ArtworkCacheAction.Clear)
+            {
+                _lastArtKey = trackKey;
+                _cachedArt = null;
+                _cachedTint = Color.FromRgb(0x3B, 0x26, 0x3B);
             }
 
             var dur = winTimeline.EndTime > winTimeline.StartTime
@@ -288,6 +290,68 @@ public sealed class SmtcMediaService : IDisposable
         {
             _refreshLock.Release();
         }
+    }
+
+    public enum ArtworkCacheAction
+    {
+        Keep,
+        Decode,
+        Clear
+    }
+
+    public static string BuildTrackArtKey(string appShort, string title, string artist, string album)
+        => $"{appShort}|{title}|{artist}|{album}";
+
+    /// <summary>
+    /// Decides whether to keep, decode, or clear the cached album artwork.
+    /// Keeps existing artwork when the same track repeats and SMTC omits/nulls the thumbnail on 2nd+ playback.
+    /// </summary>
+    public static ArtworkCacheAction ResolveArtworkCacheAction(
+        string trackKey,
+        string lastTrackKey,
+        bool hasCachedArt,
+        bool hasThumbnail)
+    {
+        bool sameTrack = string.Equals(trackKey, lastTrackKey, StringComparison.Ordinal);
+        if (!sameTrack)
+            return hasThumbnail ? ArtworkCacheAction.Decode : ArtworkCacheAction.Clear;
+
+        if (!hasCachedArt && hasThumbnail)
+            return ArtworkCacheAction.Decode;
+
+        return ArtworkCacheAction.Keep;
+    }
+
+    /// <summary>
+    /// Selects the active music session index from evaluated SMTC sessions.
+    /// Never falls back to a previously paused music player while a non-music media session is actively playing.
+    /// </summary>
+    public static int SelectMusicSessionIndex(
+        IReadOnlyList<(MediaSessionCandidate Candidate, MusicFilterDecision Decision)> evaluatedSessions)
+    {
+        int bestPaused = -1;
+        bool hasActiveNonMusicPlaying = false;
+
+        for (int i = 0; i < evaluatedSessions.Count; i++)
+        {
+            var (candidate, decision) = evaluatedSessions[i];
+            if (decision.IsMusic)
+            {
+                if (candidate.IsPlaying)
+                    return i;
+                if (candidate.IsPaused && bestPaused < 0)
+                    bestPaused = i;
+            }
+            else if (candidate.IsPlaying)
+            {
+                hasActiveNonMusicPlaying = true;
+            }
+        }
+
+        if (hasActiveNonMusicPlaying)
+            return -1;
+
+        return bestPaused;
     }
 
     private static CandidateMediaKind MapMediaKind(MediaPlaybackType? type) => type switch

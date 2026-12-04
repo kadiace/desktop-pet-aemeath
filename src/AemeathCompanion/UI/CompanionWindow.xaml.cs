@@ -22,8 +22,13 @@ public partial class CompanionWindow : Window
     private readonly AppUpdateService _updateService;
     private readonly MusicBubbleWindow _bubbleWindow;
     private readonly PlatformMiniPlayerWindow _miniPlayerWindow;
+    private readonly UpdateBubbleWindow _updateBubbleWindow;
     private readonly ActionMenuWindow _menuWindow;
     private readonly TrayIconService _trayService;
+
+    private bool _updateNoticeActive;
+    private string? _activeUpdateTag;
+    private string? _dismissedUpdateTag;
 
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private double _lastTickSec;
@@ -80,6 +85,12 @@ public partial class CompanionWindow : Window
 
         _bubbleWindow = new MusicBubbleWindow();
         _miniPlayerWindow = new PlatformMiniPlayerWindow();
+        _updateBubbleWindow = new UpdateBubbleWindow();
+        _updateBubbleWindow.BubbleClicked += () =>
+        {
+            DismissUpdateBubble();
+            OpenActionMenu();
+        };
         _menuWindow = new ActionMenuWindow();
         WireActionMenuEvents();
 
@@ -88,7 +99,15 @@ public partial class CompanionWindow : Window
             if (_closing) return;
             Dispatcher.BeginInvoke(() =>
             {
-                if (!_closing && _menuWindow.IsVisible)
+                if (_closing) return;
+                if (result.IsUpdateAvailable &&
+                    !string.Equals(result.LatestTag, _dismissedUpdateTag, StringComparison.OrdinalIgnoreCase))
+                {
+                    _activeUpdateTag = result.LatestTag;
+                    _updateBubbleWindow.SetVersionTag(result.LatestTag);
+                    _updateNoticeActive = true;
+                }
+                if (_menuWindow.IsVisible)
                     _menuWindow.SyncUpdateUi(result, _updateService.IsChecking, _updateService.IsUpdating);
             });
         };
@@ -166,6 +185,7 @@ public partial class CompanionWindow : Window
         if (_hwnd != 0) Win32Interop.ForceTopmost(_hwnd);
         _bubbleWindow.ReinforceTopmost();
         _miniPlayerWindow.ReinforceTopmost();
+        _updateBubbleWindow.ReinforceTopmost();
     }
 
     private bool ShouldRunAudioVisualizer()
@@ -187,7 +207,7 @@ public partial class CompanionWindow : Window
         {
             if (_closing) return;
             double dpiScale = CurrentDpiScale();
-            _controller.UpdateMusicState(snapshot.IsMusicPlaying, _monitors, dpiScale);
+            _controller.UpdateMusicState(snapshot.IsMusicPlaying, _monitors, dpiScale, snapshot.HasMusicSession);
             _bubbleWindow.ApplySnapshot(snapshot);
             _miniPlayerWindow.ApplySnapshot(snapshot);
             _audioAnalyzer.SetActive(ShouldRunAudioVisualizer());
@@ -313,6 +333,19 @@ public partial class CompanionWindow : Window
             audio: _audioAnalyzer,
             enforceTopmost: enforceTop);
 
+        bool showUpdateBubble = _updateNoticeActive &&
+                                !_controller.ShouldShowBubble &&
+                                !_controller.ShouldShowPlatformMiniPlayer;
+        _updateBubbleWindow.UpdateLayoutAndRender(
+            visible: showUpdateBubble,
+            companionCenterX: _controller.X,
+            companionCenterY: _controller.Y,
+            companionHalfHpx: _controller.HalfHeightPx(dpiScale),
+            spriteTopPadPx: spriteTopPadPx,
+            monitors: _monitors,
+            dt: dt,
+            enforceTopmost: enforceTop);
+
         if (_controller.ConsumeDirtyFlag(dt))
         {
             CompanionStateStorage.Save(_controller.ExportState());
@@ -413,8 +446,18 @@ public partial class CompanionWindow : Window
 
     // --- Native Mouse Interactions ---
 
+    private void DismissUpdateBubble()
+    {
+        if (!_updateNoticeActive) return;
+        _updateNoticeActive = false;
+        _dismissedUpdateTag = _activeUpdateTag;
+        if (_updateBubbleWindow.IsVisible)
+            _updateBubbleWindow.Hide();
+    }
+
     private void OnMouseLeftDown(object sender, MouseButtonEventArgs e)
     {
+        DismissUpdateBubble();
         if (_menuWindow.IsVisible) _menuWindow.Hide();
 
         if (!Win32Interop.GetCursorPos(out var cur)) return;
@@ -534,6 +577,7 @@ public partial class CompanionWindow : Window
 
     private void OnMouseRightUp(object sender, MouseButtonEventArgs e)
     {
+        DismissUpdateBubble();
         if (_leftArmed)
         {
             _leftArmed = false;
@@ -546,6 +590,7 @@ public partial class CompanionWindow : Window
 
     private void OpenActionMenu()
     {
+        DismissUpdateBubble();
         double dpiScale = CurrentDpiScale();
         _menuWindow.ShowAt(
             _controller.X,
@@ -613,6 +658,7 @@ public partial class CompanionWindow : Window
             Topmost = _controller.AlwaysOnTop;
             _bubbleWindow.Topmost = _controller.AlwaysOnTop;
             _miniPlayerWindow.Topmost = _controller.AlwaysOnTop;
+            _updateBubbleWindow.Topmost = _controller.AlwaysOnTop;
             if (_controller.AlwaysOnTop) ReinforceTopmostAll();
             CompanionStateStorage.Save(_controller.ExportState());
             _menuWindow.SyncUi(_controller, _smtcService.Current);
@@ -670,11 +716,13 @@ public partial class CompanionWindow : Window
         _trayService.OpenMenuRequested += () => Dispatcher.BeginInvoke(OpenActionMenu);
         _trayService.SwitchModeARequested += () => Dispatcher.BeginInvoke(() =>
         {
+            DismissUpdateBubble();
             _controller.SetMode(CompanionMode.A, _monitors, CurrentDpiScale());
             _audioAnalyzer.SetActive(ShouldRunAudioVisualizer());
         });
         _trayService.SwitchModeBRequested += () => Dispatcher.BeginInvoke(() =>
         {
+            DismissUpdateBubble();
             _controller.SetMode(CompanionMode.B, _monitors, CurrentDpiScale());
             _audioAnalyzer.SetActive(ShouldRunAudioVisualizer());
             _rawWindows = _platformScanner.CaptureVisibleWindows(_monitors);
@@ -682,6 +730,7 @@ public partial class CompanionWindow : Window
         });
         _trayService.SwitchMusicModeRequested += () => Dispatcher.BeginInvoke(() =>
         {
+            DismissUpdateBubble();
             _controller.EnterMusicMode(_monitors, CurrentDpiScale());
             _bubbleWindow.ApplySnapshot(_smtcService.Current);
             _audioAnalyzer.SetActive(ShouldRunAudioVisualizer());
@@ -699,6 +748,7 @@ public partial class CompanionWindow : Window
             Topmost = _controller.AlwaysOnTop;
             _bubbleWindow.Topmost = _controller.AlwaysOnTop;
             _miniPlayerWindow.Topmost = _controller.AlwaysOnTop;
+            _updateBubbleWindow.Topmost = _controller.AlwaysOnTop;
             if (_controller.AlwaysOnTop) ReinforceTopmostAll();
             CompanionStateStorage.Save(_controller.ExportState());
         });
@@ -757,5 +807,6 @@ public partial class CompanionWindow : Window
         try { _menuWindow.Close(); } catch { }
         try { _bubbleWindow.Close(); } catch { }
         try { _miniPlayerWindow.Close(); } catch { }
+        try { _updateBubbleWindow.Close(); } catch { }
     }
 }

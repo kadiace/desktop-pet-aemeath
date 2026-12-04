@@ -1,8 +1,82 @@
 using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using AemeathCompanion.Engine;
 using AemeathCompanion.Media;
 using AemeathCompanion.Native;
+using AemeathCompanion.UI;
 using AemeathCompanion.Update;
+
+if (args.Length >= 2 && args[0] == "--render-update-bubble")
+{
+    string outPath = args[1];
+    Exception? renderError = null;
+    var sta = new Thread(() =>
+    {
+        try
+        {
+            const int width = 340;
+            const int height = 310;
+            var root = new Canvas
+            {
+                Width = width,
+                Height = height,
+                Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x1E, 0x20, 0x29))
+            };
+
+            var bubble = new UpdateBubbleControl();
+            bubble.SetVersionTag("v0.0.10");
+            bubble.UpdateFrame(0.25, UpdateBubbleControl.CanvasWidth * 0.5);
+            Canvas.SetLeft(bubble, (width - UpdateBubbleControl.CanvasWidth) * 0.5);
+            Canvas.SetTop(bubble, 24);
+            root.Children.Add(bubble);
+
+            var sprites = new GifSpriteBank();
+            sprites.LoadFromDirectory(Path.Combine(AppContext.BaseDirectory, "Assets", "Sprites"));
+            var aemeath = sprites.Get("aemeath");
+            var img = new System.Windows.Controls.Image
+            {
+                Source = aemeath.Frames[0].Bitmap,
+                Width = 200,
+                Height = 200,
+                Stretch = Stretch.Uniform
+            };
+            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.NearestNeighbor);
+            Canvas.SetLeft(img, (width - 200) * 0.5);
+            Canvas.SetTop(img, 96);
+            root.Children.Add(img);
+
+            root.Measure(new System.Windows.Size(width, height));
+            root.Arrange(new Rect(0, 0, width, height));
+            root.UpdateLayout();
+
+            var rtb = new RenderTargetBitmap(width * 2, height * 2, 192, 192, PixelFormats.Pbgra32);
+            rtb.Render(root);
+
+            var enc = new PngBitmapEncoder();
+            enc.Frames.Add(BitmapFrame.Create(rtb));
+            Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
+            using var fs = File.Create(outPath);
+            enc.Save(fs);
+        }
+        catch (Exception ex)
+        {
+            renderError = ex;
+        }
+    });
+    sta.SetApartmentState(ApartmentState.STA);
+    sta.Start();
+    sta.Join();
+    if (renderError is not null)
+    {
+        Console.Error.WriteLine(renderError);
+        return 1;
+    }
+    Console.WriteLine($"Rendered verification screenshot: {outPath}");
+    return 0;
+}
 
 int passed = 0;
 int failed = 0;
@@ -489,7 +563,7 @@ void Assert(bool condition, string name)
     Assert(AppUpdateService.IsNewerVersion("1.0.0-beta.1", "1.0.0"), "SemVer treats stable release as newer than pre-release");
     Assert(!AppUpdateService.IsNewerVersion("1.2.0", "v1.2.0"), "SemVer returns false for identical versions");
     Assert(!AppUpdateService.IsNewerVersion("1.2.0", "v1.1.9"), "SemVer returns false for older candidate");
-    Assert(AppUpdateService.ReadAssemblyVersion() == "0.0.9", "Assembly version matches project Version (0.0.9)");
+    Assert(AppUpdateService.ReadAssemblyVersion() == "0.1.0", "Assembly version matches project Version (0.1.0)");
 
     // Unreachable update server surfaces clear disconnected/failure status
     using (var offlineUpdater = new AppUpdateService("http://127.0.0.1:1"))
@@ -767,6 +841,66 @@ if (args.Length >= 2 && args[0] == "--render-mini-preview")
     {
         try { if (Directory.Exists(tempControlDir)) Directory.Delete(tempControlDir, recursive: true); } catch { }
     }
+}
+
+// ============================================================
+// 11. Repeat Artwork Cache & Non-Music Session Priority Tests
+// ============================================================
+{
+    string trackA = SmtcMediaService.BuildTrackArtKey("Spotify", "Supernova", "aespa", "Armageddon");
+    string trackB = SmtcMediaService.BuildTrackArtKey("Spotify", "Armageddon", "aespa", "Armageddon");
+
+    Assert(SmtcMediaService.ResolveArtworkCacheAction(trackA, string.Empty, hasCachedArt: false, hasThumbnail: true)
+           == SmtcMediaService.ArtworkCacheAction.Decode,
+        "First playback with thumbnail decodes album art");
+    Assert(SmtcMediaService.ResolveArtworkCacheAction(trackA, trackA, hasCachedArt: true, hasThumbnail: false)
+           == SmtcMediaService.ArtworkCacheAction.Keep,
+        "Repeated playback of same track keeps cached art even when SMTC omits thumbnail");
+    Assert(SmtcMediaService.ResolveArtworkCacheAction(trackA, trackA, hasCachedArt: false, hasThumbnail: true)
+           == SmtcMediaService.ArtworkCacheAction.Decode,
+        "Same track retries decoding when previous art was missing and thumbnail becomes available");
+    Assert(SmtcMediaService.ResolveArtworkCacheAction(trackB, trackA, hasCachedArt: true, hasThumbnail: false)
+           == SmtcMediaService.ArtworkCacheAction.Clear,
+        "New track without thumbnail clears previous track's cached art");
+
+    var nonMusicVideo = new MediaSessionCandidate("chrome.exe", CandidateMediaKind.Video, true, false, "Tutorial", "Channel", "", TimeSpan.FromMinutes(10));
+    var pausedSpotify = new MediaSessionCandidate("Spotify.exe", CandidateMediaKind.Music, false, true, "Supernova", "aespa", "Armageddon", TimeSpan.FromMinutes(3));
+    var playingSpotify = new MediaSessionCandidate("Spotify.exe", CandidateMediaKind.Music, true, false, "Supernova", "aespa", "Armageddon", TimeSpan.FromMinutes(3));
+
+    int idxWhenNonMusicPlaying = SmtcMediaService.SelectMusicSessionIndex([
+        (nonMusicVideo, MusicSessionFilter.Evaluate(nonMusicVideo)),
+        (pausedSpotify, MusicSessionFilter.Evaluate(pausedSpotify))
+    ]);
+    Assert(idxWhenNonMusicPlaying == -1,
+        "Active non-music playback suppresses fallback to previously paused music player");
+
+    int idxWhenOnlyMusicPaused = SmtcMediaService.SelectMusicSessionIndex([
+        (pausedSpotify, MusicSessionFilter.Evaluate(pausedSpotify))
+    ]);
+    Assert(idxWhenOnlyMusicPaused == 0,
+        "Paused music player is still selected when no non-music media is playing");
+
+    int idxWhenMusicAndNonMusicPlaying = SmtcMediaService.SelectMusicSessionIndex([
+        (nonMusicVideo, MusicSessionFilter.Evaluate(nonMusicVideo)),
+        (playingSpotify, MusicSessionFilter.Evaluate(playingSpotify))
+    ]);
+    Assert(idxWhenMusicAndNonMusicPlaying == 1,
+        "Actively playing music session is selected even when non-music session is also playing");
+
+    // Controller clears held pause state when hasMusicSession becomes false
+    var mon = new MonitorBounds(
+        new NativeRect { Left = 0, Top = 0, Right = 1920, Bottom = 1080 },
+        new NativeRect { Left = 0, Top = 0, Right = 1920, Bottom = 1040 },
+        IsPrimary: true);
+    var ctrl = new CompanionController(new Random(7));
+    ctrl.InitializeFromState(new CompanionPersistedState { Mode = "B", X = 500, Y = 500, SizeMultiplier = 1.0 }, [mon], 1.0);
+    ctrl.UpdateMusicState(isMusicPlaying: true, [mon], 1.0, hasMusicSession: true);
+    Assert(ctrl.ShouldShowPlatformMiniPlayer, "Platform mini player shows while music is playing");
+    ctrl.UpdateMusicState(isMusicPlaying: false, [mon], 1.0, hasMusicSession: true);
+    Assert(ctrl.ShouldShowPlatformMiniPlayer, "Platform mini player holds while music is paused");
+    ctrl.UpdateMusicState(isMusicPlaying: false, [mon], 1.0, hasMusicSession: false);
+    Assert(!ctrl.ShouldShowPlatformMiniPlayer && !ctrl.ShouldShowBubble,
+        "Held music UI clears immediately when non-music media takes over (hasMusicSession=false)");
 }
 
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

@@ -633,10 +633,35 @@ public sealed class CompanionController
         MarkDirty();
     }
 
-    public void UpdateMusicState(bool isMusicPlaying, IReadOnlyList<MonitorBounds> monitors, double dpiScale)
+    public void UpdateMusicState(bool isMusicPlaying, IReadOnlyList<MonitorBounds> monitors, double dpiScale, bool hasMusicSession = true)
     {
         bool wasSmtcPlaying = _smtcIsPlaying;
         _smtcIsPlaying = isMusicPlaying;
+
+        // When no music session is active (e.g., non-music media is playing or music player closed),
+        // immediately clear any held paused music UI instead of lingering with stale track info.
+        if (!isMusicPlaying && !hasMusicSession)
+        {
+            _musicDismissedWhilePlaying = false;
+            _platformMiniPlayerHeld = false;
+            _platformMiniPauseElapsed = -1;
+            _roamMiniPlayerActive = false;
+
+            if (MusicPlaying || PlaybackPoseHeld)
+            {
+                MusicPlaying = false;
+                PlaybackPoseHeld = false;
+                _pausedElapsed = -1;
+                var restoreMode = _modeBeforeMusic ?? Mode;
+                _modeBeforeMusic = null;
+                if (restoreMode == CompanionMode.B && Mode != CompanionMode.B)
+                    SetModeInternal(CompanionMode.B, monitors, dpiScale);
+                else if (Mode == CompanionMode.A)
+                    SetIdle(change: false);
+                MarkDirty();
+            }
+            return;
+        }
 
         // User actions always take priority: never hijack Platform mode or an active drag into full Music mode
         if ((Mode == CompanionMode.B || IsDragging) && !MusicPlaying && !PlaybackPoseHeld)

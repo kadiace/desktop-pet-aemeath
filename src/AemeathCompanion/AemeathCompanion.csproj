@@ -12,11 +12,12 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>..\..\Assets\app.ico</ApplicationIcon>
     <AssemblyName>AemeathCompanion</AssemblyName>
     <RootNamespace>AemeathCompanion</RootNamespace>
     <Product>Aemeath, the Digital Ghost</Product>
     <AssemblyTitle>Aemeath, the Digital Ghost</AssemblyTitle>
-    <Version>0.0.9</Version>
+    <Version>0.1.0</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
 
